@@ -800,6 +800,117 @@ mod signature_bundle_decode_tests {
 
         assert_eq!(decoded, bundle);
     }
+
+    #[test]
+    fn encoding_uses_url_path_not_query_or_fragment() {
+        assert_eq!(
+            artifact_encoding_from_url(
+                "https://example.test/catalog.bundle.ZST?key=synthetic#part"
+            ),
+            Some("zst")
+        );
+        assert_eq!(
+            artifact_encoding_from_url("https://example.test/bundle.br?key=synthetic"),
+            Some("br")
+        );
+        assert_eq!(
+            artifact_encoding_from_url("https://example.test/opaque?filename=malicious.zst"),
+            None
+        );
+    }
+
+    #[cfg(feature = "runtime-plugin-trust")]
+    #[tokio::test]
+    async fn redirected_zstd_bundle_and_catalog_decode() {
+        let payload = br#"{"fixture":"synthetic"}"#.to_vec();
+        let compressed = compress_zstd(payload.clone(), 3).await.expect("compress");
+        for url in [
+            "https://example.test/catalog.bundle.zst?token=synthetic",
+            "https://example.test/opaque-asset?token=synthetic",
+            "https://example.test/catalog.bundle.json",
+        ] {
+            assert_eq!(
+                decode_signature_bundle(compressed.clone(), url)
+                    .await
+                    .expect("decode bundle"),
+                payload
+            );
+            assert_eq!(
+                decode_catalog_json(compressed.clone(), url, "catalog")
+                    .await
+                    .expect("decode catalog"),
+                payload
+            );
+        }
+        assert_eq!(
+            decode_signature_bundle(payload.clone(), "https://example.test/opaque-asset")
+                .await
+                .expect("plain JSON unchanged"),
+            payload
+        );
+    }
+
+    #[cfg(feature = "runtime-plugin-trust")]
+    #[tokio::test]
+    async fn redirected_zstd_bundle_preserves_required_signer_and_signature_checks() {
+        let raw = include_bytes!("../../../test-fixtures/sigstore/fanzub-catalog-v2.1.0.json");
+        let bundle =
+            include_bytes!("../../../test-fixtures/sigstore/fanzub-catalog-v2.1.0.sigstore.json");
+        let compressed = compress_zstd(bundle.to_vec(), 3).await.expect("compress");
+        let decoded = decode_signature_bundle(compressed, "https://example.test/opaque-asset")
+            .await
+            .expect("decode genuine signed bundle");
+        let signer = RequiredSigner {
+            github_repository: "scryer-media/scryer-plugins".into(),
+            github_workflow: Some(".github/workflows/release-plugin-v3.yml".into()),
+            github_ref: Some("refs/tags/plugins-v3/release/1787972354-109745e51603".into()),
+        };
+        verify_signed_blob(raw.to_vec(), decoded.clone(), signer.clone())
+            .await
+            .expect("genuine artifact verifies");
+        let mut altered = raw.to_vec();
+        altered[0] ^= 1;
+        assert!(
+            verify_signed_blob(altered, decoded.clone(), signer.clone())
+                .await
+                .is_err()
+        );
+        let wrong_signer = RequiredSigner {
+            github_repository: "example/untrusted".into(),
+            ..signer
+        };
+        assert!(
+            verify_signed_blob(raw.to_vec(), decoded, wrong_signer)
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "runtime-plugin-trust")]
+    #[tokio::test]
+    async fn redirected_zstd_bundle_fails_closed_on_invalid_or_oversize_frames() {
+        let opaque_url = "https://example.test/opaque-asset?token=synthetic";
+        let truncated = vec![0x28, 0xb5, 0x2f, 0xfd];
+        assert!(
+            decode_signature_bundle(truncated.clone(), opaque_url)
+                .await
+                .is_err()
+        );
+        assert!(
+            decode_catalog_json(truncated, opaque_url, "catalog")
+                .await
+                .is_err()
+        );
+        let payload = vec![0; (PLUGIN_SIGNATURE_BUNDLE_OUTPUT_LIMIT as usize) + 1];
+        let compressed = compress_zstd(payload, 3).await.expect("compress");
+        let error = decode_signature_bundle(compressed, opaque_url)
+            .await
+            .expect_err("oversize signature bundle refused");
+        assert_eq!(
+            error.validation_reason(),
+            Some(crate::error_reasons::plugins::DECOMPRESSED_PAYLOAD_EXCEEDS_MAXIMUM_SIZE_BYTES)
+        );
+    }
 }
 
 #[cfg(all(test, feature = "runtime-plugin-trust"))]

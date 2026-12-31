@@ -569,8 +569,20 @@ async fn fetch_plugin_bytes_from_locations_with_redirect_policy(
     }))
 }
 
+// Validated release-asset redirects can end at opaque paths that do not
+// retain the original file extension. Recognize a Zstandard frame only when
+// the final path does not declare an encoding. This does not establish trust:
+// the signature verifier still checks the original artifact and decoded bundle.
+fn catalog_payload_encoding(bytes: &[u8], actual_url: &str) -> Option<&'static str> {
+    artifact_encoding_from_url(actual_url).or_else(|| {
+        bytes
+            .starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+            .then_some("zst")
+    })
+}
+
 async fn decode_signature_bundle(bundle: Vec<u8>, actual_url: &str) -> AppResult<Vec<u8>> {
-    match artifact_encoding_from_url(actual_url) {
+    match catalog_payload_encoding(&bundle, actual_url) {
         Some("zst") => {
             decompress_zstd(
                 bundle,
@@ -595,7 +607,7 @@ async fn decode_signature_bundle(bundle: Vec<u8>, actual_url: &str) -> AppResult
     }
 }
 async fn decode_catalog_json(raw: Vec<u8>, actual_url: &str, label: &str) -> AppResult<Vec<u8>> {
-    match artifact_encoding_from_url(actual_url) {
+    match catalog_payload_encoding(&raw, actual_url) {
         Some("zst") => decompress_zstd(raw, PLUGIN_CATALOG_JSON_OUTPUT_LIMIT, label).await,
         Some("br") => decompress_brotli(raw, PLUGIN_CATALOG_JSON_OUTPUT_LIMIT, label).await,
         _ => bound_uncompressed_bytes(raw, PLUGIN_CATALOG_JSON_OUTPUT_LIMIT, label),

@@ -1154,7 +1154,8 @@ fn validate_distribution_url(label: &str, url: &str) -> AppResult<()> {
 }
 
 pub fn artifact_encoding_from_url(url: &str) -> Option<&'static str> {
-    let normalized = url.trim().to_ascii_lowercase();
+    let parsed = Url::parse(url.trim()).ok()?;
+    let normalized = parsed.path().to_ascii_lowercase();
     if normalized.ends_with(".br") {
         Some("br")
     } else if normalized.ends_with(".zst") {
