@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 8
 
       - name: Verify pinned source and exact reviewed patch
         shell: bash
@@ -60,6 +60,101 @@ jobs:
             > "$RUNNER_TEMP/reviewed.patch"
           printf '%s  %s\n' 182c3be478a289a9b7bae2210d797470ebdad9ecae3aaeeff8b21e3f9a7bcce2 "$RUNNER_TEMP/reviewed.patch" | sha256sum --check
           git diff --check "$base" HEAD
+
+      - name: Preflight supported authentication against official v0.24.0 image
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Fail fast on first-run authentication before expensive Rust compilation.
+          # Official version only, localhost port, no external credentials or data.
+          docker run --rm -d --name catalog-fix-smoke \
+            -p 127.0.0.1:18080:8080 \
+            -e SCRYER_AUTH_ENABLED=true \
+            -e SCRYER_DISABLE_TRANSCODING=true \
+            ghcr.io/scryer-media/scryer:0.24.0
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then docker logs --tail=100 catalog-fix-smoke 2>&1 | sed -E 's/(Scryer one-time setup code: ).*/\1[redacted]/' || true; fi
+            docker stop catalog-fix-smoke >/dev/null 2>&1 || true
+            exit "$rc"
+          }
+          trap cleanup EXIT
+
+          # Exercise the same authenticated test harness but do not refresh
+          # the catalog on an unpatched version.
+          python3 - <<'PY'
+          import json
+          import re
+          import secrets
+          import subprocess
+          import time
+          import urllib.request
+          from urllib.error import URLError
+
+          origin = "http://127.0.0.1:18080"
+          deadline = time.monotonic() + 300
+          while True:
+              try:
+                  with urllib.request.urlopen(origin + "/health/ready", timeout=5) as res:
+                      health = json.load(res)
+                  if health.get("status") == "ok" and health.get("ready") is True:
+                      break
+              except (URLError, TimeoutError, ValueError):
+                  pass
+              if time.monotonic() >= deadline:
+                  raise RuntimeError("container did not become ready")
+              time.sleep(3)
+
+          def graphql(query, variables=None, token=None):
+              headers = {"Content-Type": "application/json", "Origin": origin}
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+              req = urllib.request.Request(
+                  origin + "/graphql",
+                  data=json.dumps({"query": query, "variables": variables or {}}).encode(),
+                  headers=headers,
+              )
+              with urllib.request.urlopen(req, timeout=240) as res:
+                  payload = json.load(res)
+              if payload.get("errors"):
+                  # Never print responses from authentication operations.
+                  raise RuntimeError("GraphQL operation returned errors")
+              return payload["data"]
+
+          # The fresh instance requires a real first-run authentication decision.
+          # Read its disposable one-time setup code without printing it.
+          logs = subprocess.check_output(["docker", "logs", "catalog-fix-smoke"],
+                                         stderr=subprocess.STDOUT, text=True)
+          code = re.search(r"Scryer one-time setup code: ([A-Z0-9]+-[A-Z0-9]+)", logs)
+          assert code, "initial setup code not present"
+          password = "Aa9!" + secrets.token_urlsafe(32)
+          ready = graphql(
+              "mutation Setup($input: CompleteInitialAuthenticationInput!) { "
+              "completeInitialAuthentication(input: $input) { completed "
+              "login { token passwordChangeRequired mfaEnrollmentRequired } } }",
+              {"input": {"mode": "PASSWORD", "password": password,
+                         "acknowledgeNoAuthentication": False, "setupCode": code.group(1)}},
+          )["completeInitialAuthentication"]
+          assert ready["completed"] and ready["login"], "initial authentication incomplete"
+          session = ready["login"]
+          assert not session["mfaEnrollmentRequired"], "unexpected MFA enrollment"
+          token = session["token"]
+          if session["passwordChangeRequired"]:
+              session = graphql(
+                  "mutation Change($input: CompleteRequiredPasswordChangeInput!) { "
+                  "completeRequiredPasswordChange(input: $input) "
+                  "{ token passwordChangeRequired mfaEnrollmentRequired } }",
+                  {"input": {"password": "Aa9!" + secrets.token_urlsafe(32)}},
+                  token=token,
+              )["completeRequiredPasswordChange"]
+              assert not session["passwordChangeRequired"] and not session["mfaEnrollmentRequired"]
+              token = session["token"]
+          assert token, "missing authenticated session"
+          print("Disposable instance authenticated; normal access checks retained.")
+
+          graphql("query { pluginCatalogStatus { githubAvailable lastCheckedAt } }", token=token)
+          print("Official v0.24.0 authentication preflight passed.")
+          PY
 
       - name: Install upstream-pinned Cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
@@ -253,13 +348,13 @@ jobs:
           docker run --rm -d --name catalog-fix-smoke \
             -p 127.0.0.1:18080:8080 \
             --add-host cdn.scryer.media:127.0.0.1 \
-            -e SCRYER_AUTH_ENABLED=false \
+            -e SCRYER_AUTH_ENABLED=true \
             -e SCRYER_DISABLE_TRANSCODING=true \
             -e SCRYER_PLUGIN_CATALOG_URL='https://github.com/scryer-media/scryer-plugins/releases/download/catalog%2Fv3/catalog-v3.modern.redirect.json' \
             scryer-catalog-compat-test:0.24.0
           cleanup() {
             rc=$?
-            if [ "$rc" -ne 0 ]; then docker logs --tail=100 catalog-fix-smoke || true; fi
+            if [ "$rc" -ne 0 ]; then docker logs --tail=100 catalog-fix-smoke 2>&1 | sed -E 's/(Scryer one-time setup code: ).*/\1[redacted]/' || true; fi
             docker stop catalog-fix-smoke >/dev/null 2>&1 || true
             exit "$rc"
           }
@@ -270,6 +365,9 @@ jobs:
           # only result is not proof that the bug is fixed.
           python3 - <<'PY'
           import json
+          import re
+          import secrets
+          import subprocess
           import time
           import urllib.request
           from urllib.error import URLError
@@ -288,21 +386,57 @@ jobs:
                   raise RuntimeError("container did not become ready")
               time.sleep(3)
 
-          def graphql(query):
+          def graphql(query, variables=None, token=None):
+              headers = {"Content-Type": "application/json", "Origin": origin}
+              if token:
+                  headers["Authorization"] = "Bearer " + token
               req = urllib.request.Request(
                   origin + "/graphql",
-                  data=json.dumps({"query": query}).encode(),
-                  headers={"Content-Type": "application/json", "Origin": origin},
+                  data=json.dumps({"query": query, "variables": variables or {}}).encode(),
+                  headers=headers,
               )
               with urllib.request.urlopen(req, timeout=240) as res:
                   payload = json.load(res)
-              assert not payload.get("errors"), payload.get("errors")
+              if payload.get("errors"):
+                  # Never print responses from authentication operations.
+                  raise RuntimeError("GraphQL operation returned errors")
               return payload["data"]
 
-          registry = graphql("mutation { refreshPluginCatalog { id official builtin isInstalled } }")["refreshPluginCatalog"]
+          # The fresh instance requires a real first-run authentication decision.
+          # Read its disposable one-time setup code without printing it.
+          logs = subprocess.check_output(["docker", "logs", "catalog-fix-smoke"],
+                                         stderr=subprocess.STDOUT, text=True)
+          code = re.search(r"Scryer one-time setup code: ([A-Z0-9]+-[A-Z0-9]+)", logs)
+          assert code, "initial setup code not present"
+          password = "Aa9!" + secrets.token_urlsafe(32)
+          ready = graphql(
+              "mutation Setup($input: CompleteInitialAuthenticationInput!) { "
+              "completeInitialAuthentication(input: $input) { completed "
+              "login { token passwordChangeRequired mfaEnrollmentRequired } } }",
+              {"input": {"mode": "PASSWORD", "password": password,
+                         "acknowledgeNoAuthentication": False, "setupCode": code.group(1)}},
+          )["completeInitialAuthentication"]
+          assert ready["completed"] and ready["login"], "initial authentication incomplete"
+          session = ready["login"]
+          assert not session["mfaEnrollmentRequired"], "unexpected MFA enrollment"
+          token = session["token"]
+          if session["passwordChangeRequired"]:
+              session = graphql(
+                  "mutation Change($input: CompleteRequiredPasswordChangeInput!) { "
+                  "completeRequiredPasswordChange(input: $input) "
+                  "{ token passwordChangeRequired mfaEnrollmentRequired } }",
+                  {"input": {"password": "Aa9!" + secrets.token_urlsafe(32)}},
+                  token=token,
+              )["completeRequiredPasswordChange"]
+              assert not session["passwordChangeRequired"] and not session["mfaEnrollmentRequired"]
+              token = session["token"]
+          assert token, "missing authenticated session"
+          print("Disposable instance authenticated; normal access checks retained.")
+
+          registry = graphql("mutation { refreshPluginCatalog { id official builtin isInstalled } }", token=token)["refreshPluginCatalog"]
           assert any(p["official"] and not p["builtin"] for p in registry), "remote official plugin catalog did not populate"
           assert not any(p["isInstalled"] and not p["builtin"] for p in registry), "unexpected downloaded plugin in empty smoke instance"
-          status = graphql("query { pluginCatalogStatus { githubAvailable lastCheckedAt lastError blockedActions } }")["pluginCatalogStatus"]
+          status = graphql("query { pluginCatalogStatus { githubAvailable lastCheckedAt lastError blockedActions } }", token=token)["pluginCatalogStatus"]
           assert status["githubAvailable"] and status["lastCheckedAt"] and not status["lastError"] and not status["blockedActions"], status
           print(f"Verified live signed catalog refresh: {len(registry)} registry records; no non-builtin plugin installed.")
           PY
